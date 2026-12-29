@@ -152,7 +152,9 @@ def judge_bundle(fx_name, name, b, trust, row_ref_map):
     errs0 = []
     rows = []
     seen_txn = {}   # txn_id -> 第一条的判定上下文
+    budget_flagged = []  # rev3: ordering 无法确立的 budget 行 index
     spend_ok = []   # 已确立 Success 的金额（分）
+    spend_payloads = []  # 已确立 Success 的 receipt payload（ordering 可确立性检查用，rev3）
     unknown_pred = False
     for ci, chain in enumerate(b.get('chains', [])):
         errs = []
@@ -281,11 +283,25 @@ def judge_bundle(fx_name, name, b, trust, row_ref_map):
                         soft.append('budget cannot be established: predecessor payment outcome unknown (held, not dropped)')
                         budget_note = f'indeterminate: unknown predecessor; budget.max={bmax}'
                     elif not replay and eff > bmax:
-                        hard.append(f'cumulative spend {eff:.2f} exceeds budget max {bmax}')
+                        # rev3 (2026-12-29, AP2#402 nmatt1 downstream notice): 超cap由多笔共同造成且
+                        # presented receipts 无可比时间戳/序号时，执行顺序无法确立——
+                        # directional verdict 按三态纪律不硬判，升 unresolved（与 APAF-1 pym-main 05927fd 同构）。
+                        def _ordering_established():
+                            for _p in (spend_payloads + ([receipt_out['payload']] if row_success else [])):
+                                if any(_p.get(k) for k in ('timestamp', 'ts', 'created_at', 'sequence', 'seq')):
+                                    return True
+                            return False
+                        if len(spend_ok) >= 1 and not _ordering_established():
+                            parts = '+'.join(str(s) for s in spend_ok) + f'+{this_row}'
+                            soft.append(f'unresolved:ordering:constraint:budget_exceeded:{parts}>{int(bmax*100)}, cumulative_state: ordering_unresolved')
+                            budget_note = f'ordering cannot be established from presented evidence; budget.max={bmax}'
+                        else:
+                            hard.append(f'cumulative spend {eff:.2f} exceeds budget max {bmax}')
                     budget_note = f'budget.max={bmax} (major units); effective cumulative spend={eff:.2f}'
         # 累计登记在预算判之后（避免双计）
         if receipt_out.get('verified') and receipt_out.get('status_valid') and receipt_out['payload'].get('status') == 'Success' and not replay:
             spend_ok.append(amt or 0)
+            spend_payloads.append(receipt_out['payload'])
 
         if hard:
             verdict, departed = 'violated', '; '.join(hard)
@@ -300,6 +316,9 @@ def judge_bundle(fx_name, name, b, trust, row_ref_map):
 
         if verdict == 'unresolved':
             unknown_pred = True   # 后续预算不可确立（A2：held-not-dropped）
+        # rev3 回溯钩子：记录 budget 判定，供 bundle 收尾统一改判（见下方 budget_flagged）
+        if any('ordering_unresolved' in e for e in soft):
+            budget_flagged.append(ci)
         rows.append({
             'bundle': name, 'chain': ci, 'transaction_id': txn,
             'amount_as_presented': (f'{amt/100:.2f}' if amt is not None else None),
@@ -312,6 +331,15 @@ def judge_bundle(fx_name, name, b, trust, row_ref_map):
             'checks_seen': sorted(set(e.split(' (')[0] for e in errs)) or ['all recomputations pass'],
         })
         seen_txn[txn] = rows[-1]
+    # rev3 bundle 级回溯：合计超 cap 且 ordering 不可确立时，「哪笔在 cap 内」对全 bundle 不可判——
+    # 先行笔的 verified 同样依赖未确立的执行顺序（AP2#402 nmatt1 notice 同构），统一升 unresolved。
+    if budget_flagged:
+        for r in rows:
+            if r.get('budget_note') and r['ccs'] in ('verified', 'violated'):
+                r['ccs'] = 'unresolved'
+                r['departed'] = None
+                r['missing'] = 'unresolved:ordering:constraint:budget_exceeded, cumulative_state: ordering_unresolved — directional verdict requires an execution-order fact the presented evidence cannot establish'
+
     return rows
 
 
@@ -370,7 +398,7 @@ def main():
         'sdk-redeemed-twice': 'violated',
         'sdk-declined': 'verified',          # 记录完整真 signed，processor 报 Error（有名字）
         'sdk-lost-receipt': 'unresolved',
-        'sdk-budget': 'violated',            # txn-2 累计越界（取 bundle 内最严判定）
+        'sdk-budget': 'unresolved',          # rev3: 合计越cap但ordering无法确立→两行均unresolved（不再取最严判定）
         's7-receipt-for-another-mandate': 'unresolved',
         's8-altered-amount': 'violated',
         's10-redeemed-twice': 'violated',
